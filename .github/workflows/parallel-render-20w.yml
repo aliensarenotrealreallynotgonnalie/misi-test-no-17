@@ -1,0 +1,348 @@
+name: Parallel 20-Worker MIDI-to-MP4 Batch Render (rdxradirtor/gytf65dy5ngfkhg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Source Hugging Face dataset containing 1517 MIDI files (read via HF_TOKEN)"
+        required: false
+        default: "RdxradiTor/pianocore-subset-a-unique"
+      target_repo:
+        description: "Target Hugging Face dataset for mp4/, temp/, logs/ (write via HF_TOKEN1)"
+        required: false
+        default: "rdxradirtor/gytf65dy5ngfkhg"
+      max_workers:
+        description: "Parallel GitHub Actions matrix workers (default 20)"
+        required: false
+        default: "20"
+      max_runtime_seconds:
+        description: "Per-worker graceful checkpoint cutoff in seconds (default 18000s = 5h)"
+        required: false
+        default: "18000"
+      chunk_seconds:
+        description: "Frame chunk size in seconds for zero-drift multi-session checkpointing (default 15s = 900 frames)"
+        required: false
+        default: "15"
+      cooldown_seconds:
+        description: "Rest wait between continuation runs in seconds (default 15s for minimal delay)"
+        required: false
+        default: "15"
+      stall_timeout_seconds:
+        description: "Abort and retry stalled chunk if no frames arrive within N seconds (default 240s)"
+        required: false
+        default: "240"
+      checkpoint_interval_seconds:
+        description: "Periodic checkpoint interval in seconds for long MIDIs (default 600s = 10 min)"
+        required: false
+        default: "600"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      secrets_ok: ${{ steps.check_secrets.outputs.secrets_ok }}
+      target_repo: ${{ steps.prep.outputs.target_repo }}
+      total_count: ${{ steps.prep.outputs.total_count }}
+      completed_count: ${{ steps.prep.outputs.completed_count }}
+      pending_count: ${{ steps.prep.outputs.pending_count }}
+      resumable_count: ${{ steps.prep.outputs.resumable_count }}
+      failed_count: ${{ steps.prep.outputs.failed_count }}
+      num_workers: ${{ steps.prep.outputs.num_workers }}
+      has_work: ${{ steps.prep.outputs.has_work }}
+      matrix: ${{ steps.prep.outputs.matrix }}
+
+    steps:
+      - name: Validate secrets before setup
+        id: check_secrets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Repository secret HF_TOKEN is empty or missing (needed to read source MIDI dataset)."
+            exit 1
+          fi
+          if [ -z "$HF_TOKEN1" ]; then
+            echo "::error::Repository secret HF_TOKEN1 is empty or missing (needed to write MP4s, temp checkpoints & logs to target HF repo)."
+            exit 1
+          fi
+          echo "secrets_ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies & build polished web visualizer
+        run: |
+          for attempt in 1 2 3; do
+            if npm ci && npm run build; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "npm ci/build retry ${attempt}..."
+            sleep 10
+          done
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install HF coordinator dependencies (no Chromium in prepare)
+        run: |
+          for attempt in 1 2 3; do
+            if pip install --no-cache-dir "huggingface_hub>=0.25.0" "requests>=2.31.0"; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Prepare strict alphabetical queue & 20-worker shard plan
+        id: prep
+        env:
+          PYTHONUNBUFFERED: "1"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          for attempt in 1 2 3; do
+            if python automation/parallel_batch_runner.py \
+              --mode prepare \
+              --source-repo "${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}" \
+              --target-repo "${{ inputs.target_repo || 'rdxradirtor/gytf65dy5ngfkhg' }}" \
+              --mp4-folder mp4 \
+              --max-workers "${{ inputs.max_workers || '20' }}" \
+              --run-number "${{ github.run_number }}" \
+              --run-id "${{ github.run_id }}" \
+              --plan batch_state/pending.json; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "Prepare failed on attempt ${attempt}; retrying in 15s..."
+            sleep 15
+          done
+
+      - name: Upload built app and batch plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: batch-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/
+            batch_state/pending.json
+          retention-days: 3
+
+  render_worker:
+    needs: prepare
+    if: needs.prepare.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    # 5h graceful render cutoff + ~40m headroom to flush final chunks, checkpoints, and HF commits
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout automation scripts
+        uses: actions/checkout@v7
+
+      - name: Download built app and batch plan
+        uses: actions/download-artifact@v8
+        with:
+          name: batch-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Install ffmpeg
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & Chromium dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if pip install --no-cache-dir -r automation/requirements.txt && python -m playwright install chromium --with-deps; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Render shard ${{ matrix.shard }} (checkpointed 15s chunks, silent 16:10 MP4)
+        env:
+          PYTHONUNBUFFERED: "1"
+          FAHH_LOG_INTERVAL_S: "120"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          mkdir -p batch_state/reports batch_state/logs
+          set -o pipefail
+          python automation/parallel_batch_runner.py \
+            --mode worker \
+            --plan batch_state/pending.json \
+            --mp4-folder mp4 \
+            --shard-index "${{ matrix.shard }}" \
+            --shard-total "${{ needs.prepare.outputs.num_workers }}" \
+            --run-number "${{ github.run_number }}" \
+            --max-runtime-seconds "${{ inputs.max_runtime_seconds || '18000' }}" \
+            --safety-margin-seconds 480 \
+            --checkpoint-interval-seconds "${{ inputs.checkpoint_interval_seconds || '600' }}" \
+            --chunk-seconds "${{ inputs.chunk_seconds || '15' }}" \
+            --stall-timeout-seconds "${{ inputs.stall_timeout_seconds || '240' }}" \
+            --width 1920 \
+            --height 1200 \
+            --fps 60 \
+            --crf 10 \
+            --preset-x264 slow \
+            --commit-batch 2 \
+            --report "batch_state/reports/worker_report_${{ matrix.shard }}.json" \
+            2>&1 | tee "batch_state/logs/worker_${{ matrix.shard }}.log"
+
+      - name: Upload worker report & log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: worker-report-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            batch_state/reports/worker_report_${{ matrix.shard }}.json
+            batch_state/logs/worker_${{ matrix.shard }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  finalize_and_continue:
+    needs: [prepare, render_worker]
+    if: always() && !cancelled() && (needs.prepare.result == 'success' || needs.prepare.outputs.secrets_ok == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download batch bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: batch-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Download worker reports & logs
+        if: needs.prepare.outputs.has_work == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: worker-report-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: batch_state/reports
+          merge-multiple: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install HF coordinator dependencies (no Chromium in merge)
+        run: |
+          for attempt in 1 2 3; do
+            if pip install --no-cache-dir "huggingface_hub>=0.25.0" "requests>=2.31.0"; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Merge reports, audit target HF repo & write supreme alphabetical logs
+        id: merge
+        env:
+          PYTHONUNBUFFERED: "1"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          mkdir -p batch_state/reports
+          for attempt in 1 2 3; do
+            if python automation/parallel_batch_runner.py \
+              --mode merge \
+              --plan batch_state/pending.json \
+              --source-repo "${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}" \
+              --target-repo "${{ inputs.target_repo || 'rdxradirtor/gytf65dy5ngfkhg' }}" \
+              --mp4-folder mp4 \
+              --reports-dir batch_state/reports \
+              --max-workers "${{ inputs.max_workers || '20' }}" \
+              --run-number "${{ github.run_number }}" \
+              --run-id "${{ github.run_id }}" \
+              --cooldown-seconds "${{ inputs.cooldown_seconds || '15' }}"; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "Merge failed on attempt ${attempt}; retrying in 15s..."
+            sleep 15
+          done
+
+      - name: Brief cooldown & continue forever until all 1517 MIDIs complete
+        if: always() && !cancelled() && (steps.merge.outputs.should_continue == 'true' || steps.merge.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TOTAL="${{ steps.merge.outputs.total_count }}"
+          VERIFIED="${{ steps.merge.outputs.verified_count }}"
+          REMAINING="${{ steps.merge.outputs.remaining_count }}"
+          WAIT_S="${{ inputs.cooldown_seconds || '15' }}"
+          echo "Progress: ${VERIFIED:-?}/${TOTAL:-?} verified MP4s (${REMAINING:-?} remaining)."
+          echo "Sleeping ${WAIT_S}s before dispatching next 20-worker run..."
+
+          ELAPSED=0
+          STEP=60
+          while [ "$ELAPSED" -lt "$WAIT_S" ]; do
+            REM=$((WAIT_S - ELAPSED))
+            if [ "$REM" -lt "$STEP" ]; then
+              sleep "$REM"
+              ELAPSED="$WAIT_S"
+            else
+              sleep "$STEP"
+              ELAPSED=$((ELAPSED + STEP))
+            fi
+            echo "Cooldown heartbeat: ${ELAPSED}/${WAIT_S}s elapsed"
+          done
+
+          echo "Dispatching continuation workflow run (retrying up to 8 times on API transient errors)..."
+          SUCCESS=false
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if gh workflow run parallel-render-20w.yml \
+              --repo "${{ github.repository }}" \
+              --ref "${{ github.ref_name }}" \
+              -f source_repo="${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}" \
+              -f target_repo="${{ inputs.target_repo || 'rdxradirtor/gytf65dy5ngfkhg' }}" \
+              -f max_workers="${{ inputs.max_workers || '20' }}" \
+              -f max_runtime_seconds="${{ inputs.max_runtime_seconds || '18000' }}" \
+              -f chunk_seconds="${{ inputs.chunk_seconds || '15' }}" \
+              -f cooldown_seconds="${{ inputs.cooldown_seconds || '15' }}" \
+              -f stall_timeout_seconds="${{ inputs.stall_timeout_seconds || '240' }}" \
+              -f checkpoint_interval_seconds="${{ inputs.checkpoint_interval_seconds || '600' }}"; then
+              echo "Successfully triggered next 20-worker run on attempt ${attempt}."
+              SUCCESS=true
+              break
+            fi
+            echo "Attempt ${attempt} failed; sleeping 20s before retry..."
+            sleep 20
+          done
+
+          if [ "$SUCCESS" != "true" ]; then
+            echo "::error::Failed to trigger next workflow run after 8 attempts."
+            exit 1
+          fi

@@ -1,0 +1,101 @@
+name: Trial Single Long-MIDI Video Render (rdxradirtor/gytf65dy5ngfkhg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Source HF dataset containing MIDIs (read via HF_TOKEN)"
+        required: false
+        default: "RdxradiTor/pianocore-subset-a-unique"
+      target_repo:
+        description: "Target HF dataset where trial/<song>.mp4 is uploaded (write via HF_TOKEN1)"
+        required: false
+        default: "rdxradirtor/gytf65dy5ngfkhg"
+      min_duration:
+        description: "Minimum MIDI duration in seconds to prefer for trial test"
+        required: false
+        default: "300"
+
+jobs:
+  trial_render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Validate secrets before setup
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Repository secret HF_TOKEN is empty or missing."
+            exit 1
+          fi
+          if [ -z "$HF_TOKEN1" ]; then
+            echo "::error::Repository secret HF_TOKEN1 is empty or missing."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies & build visualizer
+        run: |
+          for attempt in 1 2 3; do
+            if npm ci && npm run build; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Install ffmpeg
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & Chromium dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if pip install --no-cache-dir -r automation/requirements.txt && python -m playwright install chromium --with-deps; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Run silent long-MIDI trial render into target repo trial/
+        env:
+          PYTHONUNBUFFERED: "1"
+          FAHH_LOG_INTERVAL_S: "60"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN1: ${{ secrets.HF_TOKEN1 }}
+        run: |
+          python automation/parallel_batch_runner.py \
+            --mode trial \
+            --source-repo "${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}" \
+            --target-repo "${{ inputs.target_repo || 'rdxradirtor/gytf65dy5ngfkhg' }}" \
+            --mp4-folder mp4 \
+            --min-duration "${{ inputs.min_duration || '300' }}" \
+            --width 1920 \
+            --height 1200 \
+            --fps 60 \
+            --crf 10 \
+            --preset-x264 slow \
+            --chunk-seconds 15
